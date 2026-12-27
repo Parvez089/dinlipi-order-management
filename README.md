@@ -92,3 +92,5 @@ This is set up to run on one computer for development and demonstration. For liv
 
 Maintenance, Inventory, Daily Labour Cost Management and Payments are other modules. They
 appear as placeholder pages only.
+
+Demo login: merchandiser / demo1234
