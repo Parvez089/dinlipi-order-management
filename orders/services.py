@@ -20,6 +20,7 @@ MODULE_FIELDS = {"ob": "ob_status", "po": "po_status", "prod": "prod_status", "d
 CENT = Decimal("0.01")
 
 
+# form দিয়ে ডাটা যাচাই; ভুল হলে একটা পরিষ্কার error message।
 def clean(form_class, data):
     """Validate data with a form and raise one readable message on failure."""
     form = form_class(data)
@@ -30,6 +31,7 @@ def clean(form_class, data):
     return form.cleaned_data
 
 
+# নিয়ম: কোনো module-এ প্রথম ডাটা যোগ হলে Not Started থেকে In Progress হয়।
 def auto_start(style, module):
     """A module moves from Not Started to In Progress when data is first added."""
     field = MODULE_FIELDS[module]
@@ -38,6 +40,7 @@ def auto_start(style, module):
         style.save(update_fields=[field])
 
 
+# নিয়ম: module-এর সব ডাটা মুছে গেলে status আবার Not Started।
 def reset_if_empty(style, module, has_data):
     field = MODULE_FIELDS[module]
     if not has_data and getattr(style, field) != NS:
@@ -45,6 +48,7 @@ def reset_if_empty(style, module, has_data):
         style.save(update_fields=[field])
 
 
+# নিয়ম: user হাতে status বদলাতে পারে, তবে শুধু বৈধ module ও status।
 @transaction.atomic
 def set_module_status(style, module, status):
     if module not in MODULE_FIELDS or status not in m.ModuleStatus.values:
@@ -54,16 +58,19 @@ def set_module_status(style, module, status):
 
 
 # ---------------------------------------------------------------- orders
+# order ref-এর ফরম্যাট: RF-ORD-YYMM-NNN (সাল, মাস, ক্রমিক নম্বর)।
 def _order_ref(number, day):
     return f"RF-ORD-{day:%y%m}-{number:03d}"
 
 
+# New order ফর্মে পরের ref-এর preview; এতে নম্বর খরচ হয় না।
 def next_order_ref(day=None):
     """Preview of the next reference: RF-ORD-YYMM-NNN."""
     counter = m.Counter.objects.filter(name="order").first()
     return _order_ref(counter.value if counter else 1, day or timezone.localdate())
 
 
+# নিয়ম: order save করার সময় নম্বর নেওয়া হয়; নম্বর প্রতি মাসে নতুন করে শুরু হয় না, আবার ব্যবহারও হয় না।
 def _take_order_ref():
     """Reserve a running number. It never restarts and is never reused."""
     counter, _ = m.Counter.objects.select_for_update().get_or_create(name="order")
@@ -76,19 +83,24 @@ def _take_order_ref():
     return ref
 
 
+# নিয়ম: বড়/ছোট হাতের পার্থক্যে একই buyer দুইবার তৈরি হবে না।
 def get_buyer(name):
     name = name.strip()
     return m.Buyer.objects.filter(name__iexact=name).first() or m.Buyer.objects.create(name=name)
 
 
+# order তৈরি ও edit-এর নিয়ম।
 @transaction.atomic
 def save_order(data, order=None):
     d = clean(forms.OrderForm, data)
+    # নিয়ম: ship date, order date-এর আগে হতে পারবে না।
     if d["ship"] < d["date"]:
         raise ValidationError("Ship date cannot be before the order date.")
     if order is None:
         order = m.Order(ref=_take_order_ref())
+        # নিয়ম: নতুন order লিস্টের সবার উপরে থাকে।
         order.rank = (m.Order.objects.aggregate(x=Max("rank"))["x"] or 0) + 1
+    # নিয়ম: accounting entry থাকলে currency বদলানো যাবে না।
     elif order.currency != d["currency"] and order.entries.exists():
         raise ValidationError("Currency cannot be changed after accounting entries exist.")
     order.buyer = get_buyer(d["buyer"])
@@ -101,14 +113,17 @@ def save_order(data, order=None):
 
 
 # ---------------------------------------------------------------- styles
+# style যোগ করার নিয়ম।
 @transaction.atomic
 def add_style(order, data):
     d = clean(forms.StyleForm, data)
+    # নিয়ম: style no সব order মিলিয়ে unique।
     if m.Style.objects.filter(style_no__iexact=d["no"]).exists():
         raise ValidationError(f"Style no {d['no']} already exists")
     style = m.Style.objects.create(
         order=order, style_no=d["no"], description=d["name"], item=d["item"], fabric=d["fabric"],
         quantity=d["qty"], fob=d["fob"] or 0, colors=d["colors"])
+    # নিয়ম: New order-এ style যোগ হলে order Running হয়।
     if order.state == m.Order.State.NEW:  # a New order with a style is Running
         order.state = m.Order.State.RUNNING
         order.save(update_fields=["state"])
@@ -116,12 +131,14 @@ def add_style(order, data):
 
 
 # ---------------------------------------------------------------- operational bulletin
+# নতুন worker-এর ID: আগের সর্বোচ্চ নম্বর + 1 (যেমন E-115)।
 def _next_employee_code():
     numbers = [int(c[2:]) for c in m.Employee.objects.values_list("code", flat=True)
                if c.startswith("E-") and c[2:].isdigit()]
     return f"E-{max(numbers, default=100) + 1}"
 
 
+# নিয়ম: worker count পূর্ণ সংখ্যা, 1 থেকে 50।
 def _whole(value, default=1):
     if value in (None, ""):
         return default
@@ -134,6 +151,7 @@ def _whole(value, default=1):
     return int(number)
 
 
+# নিয়ম: অন্তত একজন worker, আর মোট count operation count-এর বেশি না। কম হলে চলে (unassigned থাকে)।
 def _read_workers(data, need):
     """Workers plus an optional new employee. Their counts may not exceed the operation count."""
     workers, seen = [], set()
@@ -160,6 +178,7 @@ def _read_workers(data, need):
     return workers
 
 
+# নিয়ম: assignment প্রতি তারিখ ও line-এর জন্য আলাদা; নতুন করে save করলে আগেরটা বদলে যায়।
 def _set_roster(operation, day, line, workers):
     operation.assignments.filter(work_date=day, line=line).delete()
     m.Assignment.objects.bulk_create(
@@ -167,6 +186,7 @@ def _set_roster(operation, day, line, workers):
         for e, n in workers)
 
 
+# নতুন operation ও তার worker একসাথে save হয়; OB status শুরু হয়।
 @transaction.atomic
 def add_operation(style, data):
     d = clean(forms.OperationForm, data)
@@ -180,6 +200,7 @@ def add_operation(style, data):
     return operation
 
 
+# OB table-এ একটা ঘর edit করা।
 @transaction.atomic
 def update_operation(operation, field, value):
     """Inline edit of one cell in the OB table."""
@@ -188,6 +209,7 @@ def update_operation(operation, field, value):
     if field not in current:
         raise ValidationError("This field cannot be edited.")
     d = clean(forms.OperationForm, {**current, field: value})
+    # নিয়ম: কোনো তারিখ ও line-এ যতজন assign আছে, count তার নিচে নামানো যাবে না।
     if field == "count":
         busiest = (operation.assignments.values("work_date", "line")
                    .annotate(total=Sum("count")).order_by("-total").first())
@@ -200,6 +222,7 @@ def update_operation(operation, field, value):
     operation.save()
 
 
+# নিয়ম: শেষ operation মুছলে OB status Not Started।
 @transaction.atomic
 def delete_operation(operation):
     style = operation.style
@@ -207,6 +230,7 @@ def delete_operation(operation):
     reset_if_empty(style, "ob", style.operations.exists())
 
 
+# operation-এর count-এর মধ্যে worker assign করা।
 @transaction.atomic
 def assign_workers(operation, data):
     slot = clean(forms.WorkSlotForm, data)
@@ -215,6 +239,7 @@ def assign_workers(operation, data):
     return len(workers)
 
 
+# নিয়ম: আগের সর্বশেষ তারিখের সব line-এর assignment copy হয়; আগের তারিখ না থাকলে error।
 @transaction.atomic
 def copy_previous_day(style, data):
     """Copy all lines of the latest earlier work date onto the chosen date."""
@@ -236,6 +261,7 @@ def copy_previous_day(style, data):
 
 
 # ---------------------------------------------------------------- purchase orders
+# একটা PO-র সব line; না থাকলে error। (আলাদা PO table নেই, po_number দিয়ে group হয়।)
 def _lines_of(style, po_number):
     lines = list(style.po_lines.filter(po_number=po_number))
     if not lines:
@@ -243,10 +269,12 @@ def _lines_of(style, po_number):
     return lines
 
 
+# বড়/ছোট হাতের পার্থক্য ধরা হয় না।
 def _po_exists(style, po_number):
     return style.po_lines.filter(po_number__iexact=po_number).exists()
 
 
+# নিয়ম: PO number style-এর মধ্যে unique। শুরুতে Lot-1, প্রথম color, quantity 0।
 @transaction.atomic
 def add_po(style, data):
     d = clean(forms.POForm, data)
@@ -259,6 +287,7 @@ def add_po(style, data):
     auto_start(style, "po")
 
 
+# নিয়ম: নতুন lot অব্যবহৃত নম্বর পায়, আগের line-এর color ও ship date নেয়।
 @transaction.atomic
 def add_lot(style, po_number):
     lines = _lines_of(style, po_number)
@@ -274,6 +303,7 @@ def add_lot(style, po_number):
                             ship_date=last.ship_date, position=last.position + 1)
 
 
+# নিয়ম: PO-র পরিবর্তন তার সব line-এ যায়; অন্য PO-র number নেওয়া যাবে না।
 @transaction.atomic
 def edit_po(style, old_number, data):
     d = clean(forms.POForm, data)
@@ -285,6 +315,7 @@ def edit_po(style, old_number, data):
         line.save(update_fields=["po_number", "ship_date"])
 
 
+# নিয়ম: পুরো PO মুছলে, আর কোনো PO না থাকলে status Not Started।
 @transaction.atomic
 def remove_po(style, po_number):
     _lines_of(style, po_number)
@@ -292,6 +323,7 @@ def remove_po(style, po_number):
     reset_if_empty(style, "po", style.po_lines.exists())
 
 
+# lot line edit; quantity ঋণাত্মক হতে পারবে না।
 @transaction.atomic
 def update_po_line(line, field, value):
     current = {"lot": line.lot, "color": line.color, "size": line.size, "qty": line.quantity}
@@ -302,6 +334,7 @@ def update_po_line(line, field, value):
     line.save()
 
 
+# নিয়ম: শেষ line মুছলে PO status Not Started।
 @transaction.atomic
 def delete_po_line(line):
     style = line.style
@@ -310,6 +343,7 @@ def delete_po_line(line):
 
 
 # ---------------------------------------------------------------- production and pay
+# প্রতি stage-এর মোট উৎপাদন (Cutting, Sewing, Finishing, Packing)।
 def stage_totals(style):
     totals = dict.fromkeys(m.STAGES, 0)
     for row in style.production.values("stage").annotate(total=Sum("quantity")):
@@ -317,6 +351,8 @@ def stage_totals(style):
     return totals
 
 
+# Worker payment-এর হিসাব: pay = pieces × rate × worker count।
+# যে অংশে worker নেই, সেটা unassigned হিসেবে থাকে।
 def pay_breakdown(style, day, quantity, line):
     """Pieces x rate x worker count for every operation; unfilled count is left unassigned."""
     rows = []
@@ -335,6 +371,7 @@ def pay_breakdown(style, day, quantity, line):
     return rows
 
 
+# নিয়ম: Sewing entry-র জন্য line, operation, আর ওই তারিখ ও line-এ প্রতিটা operation পুরো assign থাকতে হবে।
 def _check_sewing(style, day, line):
     if not line:
         raise ValidationError("Select the line for sewing output.")
@@ -352,6 +389,7 @@ def _check_sewing(style, day, line):
             f"{', '.join(missing)}.")
 
 
+# নিয়ম: entry না থাকলে Not Started; packing style quantity-তে পৌঁছালে Completed; নাহলে In Progress।
 def _sync_production_status(style):
     totals = stage_totals(style)
     if not style.production.exists():
@@ -361,12 +399,15 @@ def _sync_production_status(style):
     style.save(update_fields=["prod_status"])
 
 
+# production entry যোগ করার নিয়ম।
 @transaction.atomic
 def add_production(style, data, user=""):
     raw_line = data.get("line")
     d = clean(forms.ProductionForm, {**data, "line": "" if raw_line == "—" else raw_line})
     if d["stage"] == "Sewing":
         _check_sewing(style, d["date"], d["line"])
+    # ঐচ্ছিক নিয়ম (default বন্ধ): কোনো stage আগের stage-এর বেশি হতে পারবে না,
+    # আর Cutting style quantity-র বেশি হতে পারবে না।
     if settings.ENFORCE_STAGE_LIMITS:
         totals = stage_totals(style)
         index = m.STAGES.index(d["stage"])
@@ -377,6 +418,7 @@ def add_production(style, data, user=""):
     entry = m.ProductionEntry.objects.create(
         style=style, date=d["date"], stage=d["stage"], line=d["line"], quantity=d["qty"], created_by=user)
     if d["stage"] == "Sewing":
+        # নিয়ম: pay entry-র সময়ই save হয়; পরে rate বদলালেও পুরনো pay বদলায় না।
         rows = pay_breakdown(style, d["date"], d["qty"], d["line"])
         for row in rows:
             row.entry = entry
@@ -385,6 +427,7 @@ def add_production(style, data, user=""):
     return entry
 
 
+# নিয়ম: একটা তারিখের একটা stage-এর সব entry একসাথে মোছা হয় (pay সহ), তারপর status আবার হিসাব হয়।
 @transaction.atomic
 def remove_production(style, day, stage):
     day = clean(forms.WorkSlotForm, {"date": day, "line": m.LINES[0]})["date"]
@@ -395,10 +438,12 @@ def remove_production(style, day, stage):
 
 
 # ---------------------------------------------------------------- documents
+# ফাইলের size পড়ার মতো করে দেখানো (KB বা MB)।
 def size_label(size):
     return f"{size / 1e6:.1f} MB" if size > 1e6 else f"{max(1, round(size / 1e3))} KB"
 
 
+# নিয়ম: প্রতিটা ফাইল সর্বোচ্চ MAX_UPLOAD_MB (10 MB)।
 def check_uploads(files):
     limit = settings.MAX_UPLOAD_MB * 1024 * 1024
     for f in files:
@@ -406,6 +451,7 @@ def check_uploads(files):
             raise ValidationError(f"{f.name} is larger than {settings.MAX_UPLOAD_MB} MB.")
 
 
+# নিয়ম: বৈধ category ও অন্তত একটা ফাইল লাগবে; uploader ও তারিখ রেকর্ড হয়।
 @transaction.atomic
 def upload_documents(style, category, files, user):
     if category not in m.DOC_CATEGORIES:
@@ -421,6 +467,7 @@ def upload_documents(style, category, files, user):
     return len(files)
 
 
+# নিয়ম: record ও ফাইল দুটোই মোছে; শেষ ফাইল হলে docs status Not Started।
 @transaction.atomic
 def delete_document(document):
     style, stored = document.style, document.file
@@ -431,6 +478,7 @@ def delete_document(document):
 
 
 # ---------------------------------------------------------------- accounting
+# নিয়ম: head name unique; sub head কমা দিয়ে দেওয়া যায়, duplicate বাদ যায়।
 @transaction.atomic
 def add_head(data):
     d = clean(forms.HeadForm, data)
@@ -445,6 +493,7 @@ def add_head(data):
     return head
 
 
+# accounting entry তৈরি ও edit-এর নিয়ম।
 @transaction.atomic
 def save_entry(order, data, files=(), remove=(), entry=None):
     d = clean(forms.EntryForm, data)
@@ -453,11 +502,13 @@ def save_entry(order, data, files=(), remove=(), entry=None):
         raise ValidationError("Choose a head.")
     style = None
     if d["style"]:
+        # নিয়ম: style দিলে সেটা এই order-এরই হতে হবে।
         style = order.styles.filter(pk=_pk(d["style"])).first()
         if style is None:
             raise ValidationError("The style does not belong to this order.")
     check_uploads(files)
     # An existing sub head is reused whatever its capitals; a new one is remembered.
+    # নিয়ম: আগের sub head থাকলে সেটাই ব্যবহার হয়, নতুন হলে মনে রাখা হয়।
     sub = head.subheads.filter(name__iexact=d["sub"]).first() or m.SubHead.objects.create(head=head, name=d["sub"])
     entry = entry or m.AccountEntry(order=order)
     entry.head, entry.sub_head, entry.style = head, sub.name, style
@@ -471,6 +522,7 @@ def save_entry(order, data, files=(), remove=(), entry=None):
     return entry
 
 
+# voucher-এর record ও ফাইল মোছে।
 def _delete_entry_document(doc):
     stored = doc.file
     doc.delete()
@@ -478,6 +530,7 @@ def _delete_entry_document(doc):
         transaction.on_commit(lambda: stored.delete(save=False))
 
 
+# নিয়ম: entry মুছলে তার সব ফাইলও মুছে যায়।
 @transaction.atomic
 def delete_entry(entry):
     for doc in entry.documents.all():
@@ -485,6 +538,7 @@ def delete_entry(entry):
     entry.delete()
 
 
+# স্ক্রিনের id (যেমন h12) থেকে database id (12) বের করা।
 def _pk(value):
     """Turn a screen id such as 'h12' into the number 12."""
     text = str(value).lstrip("ohsa")

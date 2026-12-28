@@ -17,13 +17,19 @@ from . import services
 from .seed import seed_demo
 from .serializers import build_state
 
+# নিরাপত্তা: শুধু PDF আর ছবি ব্রাউজারে সরাসরি খোলে, বাকি সব ফাইল download হয়।
 INLINE_TYPES = {".pdf": "application/pdf", ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg"}
 
 
+# সব error একই ফরম্যাটে {"error": ...} হিসেবে ফ্রন্টএন্ডে যায়।
 def error(message, status=400):
     return JsonResponse({"error": message}, status=status)
 
 
+# সব API-র সাধারণ নিয়ম:
+# - লগইন ছাড়া কোনো ডাটা দেখা বা বদলানো যাবে না (401)।
+# - business rule ভাঙলে পড়ার মতো error message যাবে (400)।
+# - সফল হলে সর্বশেষ সব ডাটা (state) ফেরত যায়, যাতে স্ক্রিন আপডেট হয়।
 def api(*methods):
     """Logged-in JSON endpoint: validation problems come back as readable messages."""
     def decorate(view):
@@ -46,6 +52,7 @@ def api(*methods):
     return decorate
 
 
+# ডাটা JSON হোক বা ফাইলসহ form হোক, দুটোকেই dictionary বানানো হয়।
 def body(request):
     """Request data as a dict, whether sent as JSON or as a form with files."""
     if request.content_type == "application/json":
@@ -59,22 +66,26 @@ def body(request):
     return request.POST.dict()
 
 
+# কে ফাইল upload বা production entry করেছে, সেই নাম রেকর্ডে রাখার জন্য।
 def who(user):
     name = user.get_full_name() or user.get_username()
     return name[:1].upper() + name[1:]
 
 
+# style না পাওয়া গেলে 404।
 def get_style(style_id):
     return get_object_or_404(m.Style, pk=style_id)
 
 
 # ---------------------------------------------------------------- page and session
+# মূল পেজ। এখানে CSRF cookie সেট হয়। DEMO_MODE চালু থাকলে demo login ও Reset বাটন দেখায়।
 @ensure_csrf_cookie
 @require_GET
 def index(request):
     return render(request, "index.html", {"demo": settings.DEMO_MODE})
 
 
+# পেজ লোডের সময় দেখে কেউ লগইন আছে কিনা; থাকলে ডাটাসহ ফেরত দেয়।
 @require_GET
 def me(request):
     if not request.user.is_authenticated:
@@ -82,6 +93,7 @@ def me(request):
     return JsonResponse({"user": who(request.user), "state": build_state()})
 
 
+# লগইন: user name ও password Django authentication দিয়ে যাচাই হয়। ভুল হলে 401।
 @csrf_protect
 @require_POST
 def sign_in(request):
@@ -97,17 +109,21 @@ def sign_in(request):
     return JsonResponse({"user": who(user), "state": build_state()})
 
 
+# লগআউট: session শেষ করে।
 @require_POST
 def sign_out(request):
     logout(request)
     return JsonResponse({"ok": True})
 
 
+# সব ডাটা নতুন করে আনার API।
 @api("GET")
 def state(request):
     return None
 
 
+# নিয়ম: শুধু DEMO_MODE চালু থাকলে sample data reset করা যায়।
+# সতর্কতা: যে কোনো লগইন করা user এটা করতে পারে, সব ডাটা মুছে যায়।
 @api("POST")
 def reset_demo(request):
     if not settings.DEMO_MODE:
@@ -117,18 +133,21 @@ def reset_demo(request):
 
 
 # ---------------------------------------------------------------- orders and styles
+# নতুন order। ref নম্বর সিস্টেম নিজে তৈরি করে (services.save_order)।
 @api("POST")
 def order_create(request):
     order = services.save_order(body(request))
     return {"message": f"Order {order.ref} created", "id": f"o{order.pk}"}
 
 
+# order edit। ref বদলানো যায় না; accounting entry থাকলে currency বদলানো যায় না।
 @api("POST")
 def order_update(request, order_id):
     services.save_order(body(request), get_object_or_404(m.Order, pk=order_id))
     return "Order saved"
 
 
+# order-এ style যোগ। style no unique হতে হবে; New order হলে Running হয়ে যায়।
 @api("POST")
 def style_create(request, order_id):
     order = get_object_or_404(m.Order, pk=order_id)
@@ -136,6 +155,7 @@ def style_create(request, order_id):
     return f"Style {style.style_no} added to {order.ref}"
 
 
+# OB, PO, Production বা Documents-এর status হাতে সেট করা।
 @api("POST")
 def module_status(request, style_id, module):
     services.set_module_status(get_style(style_id), module, body(request).get("status"))
@@ -143,6 +163,7 @@ def module_status(request, style_id, module):
 
 
 # ---------------------------------------------------------------- operational bulletin
+# নতুন operation: অন্তত একজন worker লাগে, আর worker count operation count-এর বেশি হতে পারে না।
 @api("POST")
 def operation_create(request, style_id):
     operation = services.add_operation(get_style(style_id), body(request))
@@ -150,6 +171,8 @@ def operation_create(request, style_id):
     return f"Operation added with {n} employee{'' if n == 1 else 's'}"
 
 
+# operation edit বা delete।
+# count assigned worker-এর চেয়ে কমানো যায় না। সব operation মুছলে OB status Not Started হয়।
 @api("PATCH", "DELETE")
 def operation_detail(request, operation_id):
     operation = get_object_or_404(m.Operation, pk=operation_id)
@@ -161,6 +184,7 @@ def operation_detail(request, operation_id):
     return None
 
 
+# নির্দিষ্ট তারিখ ও line-এ operation-এ worker assign করা।
 @api("POST")
 def operation_assign(request, operation_id):
     operation = get_object_or_404(m.Operation, pk=operation_id)
@@ -169,6 +193,7 @@ def operation_assign(request, operation_id):
     return f"{n} employee{'' if n == 1 else 's'} assigned to {operation.name} on {data.get('line')}"
 
 
+# আগের সর্বশেষ তারিখের assignment বেছে নেওয়া তারিখে copy করা।
 @api("POST")
 def copy_previous(request, style_id):
     previous = services.copy_previous_day(get_style(style_id), body(request))
@@ -176,6 +201,7 @@ def copy_previous(request, style_id):
 
 
 # ---------------------------------------------------------------- purchase orders
+# PO যোগ বা মুছে ফেলা। একই style-এ PO number দুইবার হতে পারে না।
 @api("POST", "DELETE")
 def po(request, style_id):
     style, data = get_style(style_id), body(request)
@@ -186,6 +212,7 @@ def po(request, style_id):
     return f"PO {str(data.get('po', '')).strip()} added"
 
 
+# PO number ও ship date বদলালে ওই PO-র সব line-এ প্রযোজ্য হয়।
 @api("POST")
 def po_edit(request, style_id):
     data = body(request)
@@ -193,12 +220,14 @@ def po_edit(request, style_id):
     return "PO saved"
 
 
+# PO-তে নতুন lot line; lot number আগেরগুলোর সাথে মিলবে না।
 @api("POST")
 def po_add_lot(request, style_id):
     services.add_lot(get_style(style_id), body(request).get("po"))
     return None
 
 
+# lot line edit বা delete। শেষ line মুছলে PO status Not Started হয়।
 @api("PATCH", "DELETE")
 def po_line(request, line_id):
     line = get_object_or_404(m.POLine, pk=line_id)
@@ -211,6 +240,8 @@ def po_line(request, line_id):
 
 
 # ---------------------------------------------------------------- production
+# production entry যোগ বা (তারিখ + stage ধরে) মুছে ফেলা।
+# Sewing হলে সব operation-এ worker assign থাকতে হবে এবং worker pay হিসাব হয়।
 @api("POST", "DELETE")
 def production(request, style_id):
     style, data = get_style(style_id), body(request)
@@ -224,6 +255,7 @@ def production(request, style_id):
 
 
 # ---------------------------------------------------------------- documents
+# style-এ ফাইল upload (প্রতিটা সর্বোচ্চ 10 MB); docs status Not Started থেকে In Progress হয়।
 @api("POST")
 def document_upload(request, style_id):
     n = services.upload_documents(get_style(style_id), request.POST.get("category"),
@@ -231,12 +263,15 @@ def document_upload(request, style_id):
     return f"{n} file(s) uploaded"
 
 
+# ফাইল delete। শেষ ফাইল মুছলে docs status Not Started হয়।
 @api("DELETE")
 def document_delete(request, doc_id):
     services.delete_document(get_object_or_404(m.StyleDocument, pk=doc_id))
     return "Document deleted"
 
 
+# নিরাপত্তা: ফাইল শুধু লগইন করা user পাবে।
+# PDF ও ছবি ছাড়া অন্য ফাইল ব্রাউজারে খোলে না, download হয়।
 def _send_file(request, doc):
     if not request.user.is_authenticated:
         return error("Please sign in again.", 401)
@@ -251,23 +286,27 @@ def _send_file(request, doc):
     return response
 
 
+# style document খোলা বা download।
 @require_GET
 def style_file(request, doc_id):
     return _send_file(request, get_object_or_404(m.StyleDocument, pk=doc_id))
 
 
+# accounting voucher বা invoice খোলা বা download।
 @require_GET
 def entry_file(request, doc_id):
     return _send_file(request, get_object_or_404(m.EntryDocument, pk=doc_id))
 
 
 # ---------------------------------------------------------------- accounting
+# নতুন account head (Earning বা Expenditure); একই নাম দুইবার হয় না।
 @api("POST")
 def head_create(request):
     head = services.add_head(body(request))
     return f"{head.name} added under {head.type}"
 
 
+# order-এ accounting entry যোগ, সাথে ফাইল দেওয়া যায়।
 @api("POST")
 def entry_create(request, order_id):
     order = get_object_or_404(m.Order, pk=order_id)
@@ -275,6 +314,7 @@ def entry_create(request, order_id):
     return f"Entry added under {entry.head.name}"
 
 
+# accounting entry edit (ফাইল যোগ বা বাদ) অথবা delete।
 @api("POST", "DELETE")
 def entry_detail(request, entry_id):
     entry = get_object_or_404(m.AccountEntry, pk=entry_id)
