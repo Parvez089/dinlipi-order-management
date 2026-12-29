@@ -6,8 +6,8 @@ from pathlib import Path
 
 from django.conf import settings
 from django.contrib.auth import authenticate, login, logout
-from django.core.exceptions import ValidationError
-from django.db import IntegrityError
+from django.core.exceptions import ImproperlyConfigured, ValidationError
+from django.db import DatabaseError, IntegrityError
 from django.http import FileResponse, Http404, JsonResponse
 from django.shortcuts import get_object_or_404, render
 from django.views.decorators.csrf import csrf_protect, ensure_csrf_cookie
@@ -133,14 +133,18 @@ def sign_in(request):
     if not username or not password:
         return error("User name and password are required.", 400)
 
-    user = authenticate(request, username=username, password=password)
+    try:
+        user = authenticate(request, username=username, password=password)
+    except (DatabaseError, ImproperlyConfigured):
+        logger.exception("Authentication failed during API login")
+        return error("Could not verify credentials.", 500)
     if user is None:
         return error("Wrong user name or password.", 401)
 
     try:
         login(request, user)
-    except Exception:
-        logger.exception("Session login failed for user %s", username)
+    except (DatabaseError, ImproperlyConfigured, ValueError):
+        logger.exception("Session login failed")
         return error("Could not start session.", 500)
 
     try:
